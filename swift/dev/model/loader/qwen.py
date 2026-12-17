@@ -118,9 +118,6 @@ class Qwen2VLLoader(ModelLoader):
         processor.global_vars = patch_qwen_vl_utils(vision_process)
         return processor
 
-    def process_model(self, model):
-        return model
-
 
 @register_model
 class QVQLoader(Qwen2VLLoader):
@@ -382,6 +379,7 @@ class Qwen4ExpLoader(Qwen3VLLoader):
         return Qwen2VLLoader.model_arch.fget(self)
 
     def process_model(self, model):
+        model = super().process_model(model)
         from ._qwen4_exp import _patch_qwen4_exp_ple_input_ids
 
         _disable_cudnn_sdpa_for_head_dim_256(model.config)
@@ -394,9 +392,7 @@ class Qwen4ExpLoader(Qwen3VLLoader):
         from peft import PeftModel
         from twinkle.model.transformers.strategy import DeepSpeedStrategy, NativeFSDPStrategy
 
-        from ._qwen4_exp import (_export_qwen4_exp_ple_ngram_cache, _load_qwen4_exp_ple_ngram_from_cache,
-                                 _parse_qwen4_exp_ple_cpu_offload, _pin_qwen4_exp_ple_ngram_on_host,
-                                 _qwen4_exp_ple_ngram_cache_path, _qwen4_exp_single_ngram_module)
+        from ._qwen4_exp import attach_host_tables, iter_ple_tables, maybe_offload, parse_cpu_offload
 
         if isinstance(model, PeftModel):
             model = model.get_base_model()
@@ -409,42 +405,31 @@ class Qwen4ExpLoader(Qwen3VLLoader):
                                          } and not getattr(module, '_swift_no_grad', False):
                 module.forward = torch.no_grad()(module.forward)
                 module._swift_no_grad = True
-        table = _qwen4_exp_single_ngram_module(model)
-        if table is None:
+        tables = list(iter_ple_tables(model))
+        if not tables:
             return
-        offload = _parse_qwen4_exp_ple_cpu_offload()
+        offload = parse_cpu_offload()
         if offload and isinstance(strategy, DeepSpeedStrategy) and strategy.is_zero_stage(3):
             logger.warning('The PLE n-gram table cannot be offloaded under DeepSpeed: `zero.Init()` flattens it '
                            'before it can be moved to host memory. Use FSDP2 to train this model with '
                            'the table offloaded.')
-        elif offload and table.weight.requires_grad:
+        elif offload and any(table.weight.requires_grad for _, _, table in tables):
             logger.warning('The PLE n-gram table is offloaded to host memory and frozen. '
                            'Set NGRAM_EMBEDDING_CPU_OFFLOAD=0 to train it on the accelerator.')
-        # Only FSDP's non-source ranks hold meta placeholders; other strategies load real
-        # weights on every rank, and with offload disabled FSDP shards the table itself.
         if offload and isinstance(strategy, NativeFSDPStrategy):
-            model_dir = self.model_info.model_dir
-            cache_path = _qwen4_exp_ple_ngram_cache_path(model_dir)
-            distributed = dist.is_available() and dist.is_initialized()
-            is_source = not distributed or strategy.is_pretrained_loading_source()
             error = None
             try:
-                if is_source:
-                    _export_qwen4_exp_ple_ngram_cache(model, cache_path, model_dir)
+                attach_host_tables(model, self.model_info.model_dir)
             except Exception as exc:
                 error = f'{type(exc).__name__}: {exc}'
-            if distributed:
+            if dist.is_available() and dist.is_initialized():
                 from twinkle.utils import framework_util
 
-                # The platform's object collective: a device backend that cannot carry Python objects
-                # (HCCL) answers with its Gloo group instead of hanging on the default one.
                 errors = framework_util.all_gather_object(error)
                 error = next((value for value in errors if value is not None), None)
             if error is not None:
-                raise RuntimeError(f'Qwen4Exp PLE cache preparation failed: {error}')
-            if table.weight.is_meta:
-                _load_qwen4_exp_ple_ngram_from_cache(model, cache_path, model_dir)
-        _pin_qwen4_exp_ple_ngram_on_host(model)
+                raise RuntimeError(f'Qwen4Exp PLE base checkpoint loading failed: {error}')
+        maybe_offload(model)
 
 
 @register_model
@@ -545,6 +530,7 @@ class OvisLoader(ModelLoader):
         return ModelArch(language_model='llm', vision_tower=['visual_tokenizer', 'vte'])
 
     def process_model(self, model):
+        model = super().process_model(model)
         model.visual_tokenizer.to(model.dtype)
         model.vte.to(model.dtype)
         model.generation_config.cache_implementation = None
@@ -605,6 +591,7 @@ class Ovis2_5Loader(ModelLoader):
         )
 
     def process_model(self, model):
+        model = super().process_model(model)
         model.visual_tokenizer.to(model.dtype)
         model.vte.to(model.dtype)
         self.delegate_to_submodel(model, 'llm', ['generate', 'forward', 'get_input_embeddings'])
@@ -1026,6 +1013,7 @@ class MidashengLMLoader(ModelLoader):
         )
 
     def process_model(self, model):
+        model = super().process_model(model)
         model.audio_encoder.float()
         return model
 
@@ -1151,6 +1139,7 @@ class _QwenOmniLoader(Qwen2VLLoader):
         return processor
 
     def process_model(self, model):
+        model = super().process_model(model)
         self.delegate_to_submodel(model, 'thinker')
         # These intermediates are not returnable tensors; keep them out of the inference outputs.
         model.config.keys_to_ignore_at_inference += ['hidden_states', 'attention_mask']
@@ -1213,9 +1202,6 @@ class Qwen3OmniMoeLoader(_QwenOmniLoader):
         config.thinker_config.audio_token_id = processor.tokenizer.encode('<|audio_pad|>')[0]
         return processor
 
-    def process_model(self, model):
-        return super().process_model(model)
-
 
 # Qwen3 speech: the model classes ship in the `qwen-asr` / `qwen-tts` pip packages, not transformers;
 # version pins guard the package's compatibility, not the checkpoint's.
@@ -1263,6 +1249,7 @@ class Qwen3ASRLoader(ModelLoader):
         return super().build_config(model_dir, **kwargs)
 
     def process_model(self, model):
+        model = super().process_model(model)
         self.delegate_to_submodel(model, 'thinker')
         return model
 
@@ -1280,7 +1267,7 @@ class Qwen3TTSLoader(ModelLoader):
 
     Three transformers 4.x/5.x gaps are bridged before importing the package:
     ``compat_check_model_inputs`` (the 4.x ``@deco()`` factory spelling would raise at import),
-    ``compat_rope_init_functions`` (5.x removed ``ROPE_INIT_FUNCTIONS['default']``, which the vendored
+    ``compat_rope_init_default`` (5.x removed ``ROPE_INIT_FUNCTIONS['default']``, which the vendored
     rotary classes index), and ``compat_rope_buffer_init`` (5.x meta loading leaves the vendored
     rotary ``inv_freq`` uninitialized -- silent numeric corruption, not an exception).
     """
@@ -1302,42 +1289,6 @@ class Qwen3TTSLoader(ModelLoader):
     @property
     def model_arch(self) -> ModelArch:
         return ModelArch(language_model=['talker'], generator=['speaker_encoder'])
-
-    @staticmethod
-    def compat_rope_init_functions():
-        """Restore the ``"default"`` RoPE init entry that transformers 5.x removed.
-
-        ``qwen_tts``'s vendored rotary classes index ``ROPE_INIT_FUNCTIONS`` with
-        ``rope_type="default"`` and raise ``KeyError`` without it. Re-register the 4.x default
-        computation when absent (with a fallback to the 5.x ``rope_parameters`` migration for
-        theta / partial_rotary_factor). Idempotent; mutating the shared dict also covers modules
-        that bound ``ROPE_INIT_FUNCTIONS`` at import time.
-        """
-        import torch
-        from transformers import modeling_rope_utils as rope_utils
-
-        init_functions = rope_utils.ROPE_INIT_FUNCTIONS
-        if 'default' in init_functions:
-            return
-
-        def _compute_default_rope_parameters(config, device=None, seq_len=None, **rope_kwargs):
-            rope_parameters = getattr(config, 'rope_parameters', None) or {}
-            base = getattr(config, 'rope_theta', None)
-            if base is None:
-                base = rope_parameters.get('rope_theta', 10000.0)
-            partial_rotary_factor = getattr(config, 'partial_rotary_factor', None)
-            if partial_rotary_factor is None:
-                partial_rotary_factor = rope_parameters.get('partial_rotary_factor', 1.0)
-            head_dim = getattr(config, 'head_dim', None)
-            if head_dim is None:
-                head_dim = config.hidden_size // config.num_attention_heads
-            dim = int(head_dim * partial_rotary_factor)
-            inv_freq = 1.0 / (
-                base**(torch.arange(0, dim, 2, dtype=torch.int64).to(device=device, dtype=torch.float) / dim))
-            return inv_freq, 1.0
-
-        _compute_default_rope_parameters._swift_compat = True
-        init_functions['default'] = _compute_default_rope_parameters
 
     @staticmethod
     def compat_rope_buffer_init():
@@ -1410,7 +1361,7 @@ class Qwen3TTSLoader(ModelLoader):
 
     def build_config(self, model_dir: str, **kwargs):
         ModelLoader.compat_check_model_inputs()
-        self.compat_rope_init_functions()
+        self.compat_rope_init_default()
         self.compat_rope_buffer_init()
         self.compat_config_special_tokens()
         from qwen_tts.core.models import Qwen3TTSConfig, Qwen3TTSForConditionalGeneration, Qwen3TTSProcessor
@@ -1423,7 +1374,7 @@ class Qwen3TTSLoader(ModelLoader):
 
     def build_processor(self, model_dir: str, config: PretrainedConfig, **kwargs):
         ModelLoader.compat_check_model_inputs()
-        self.compat_rope_init_functions()
+        self.compat_rope_init_default()
         self.compat_rope_buffer_init()
         self.compat_config_special_tokens()
         from qwen_tts import Qwen3TTSTokenizer
@@ -1437,6 +1388,7 @@ class Qwen3TTSLoader(ModelLoader):
         return processor
 
     def process_model(self, model):
+        model = super().process_model(model)
         from twinkle.patch import apply_patch
 
         from swift.dev.patch.transformers_qwen3_tts import Qwen3TTSTrainingPatch
@@ -1496,6 +1448,7 @@ class WeMMEmbeddingLoader(Qwen3_5EmbLoader):
         )
 
     def process_model(self, model):
+        model = super().process_model(model)
         from twinkle.patch import apply_patch
 
         from swift.dev.patch.wemm_embedding import WeMMEmbeddingPatch

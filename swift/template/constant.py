@@ -142,6 +142,7 @@ class LLMTemplateType:
     spark2_5 = 'spark2_5'
 
     generic_decision = 'generic_decision'
+    d3 = 'd3'
     laya = 'laya'
 
 
@@ -170,6 +171,7 @@ class MLLMTemplateType:
     qwen4_moe = 'qwen4_moe'
     qwen3_5_emb = 'qwen3_5_emb'
     wemm_embedding = 'wemm_embedding'
+    wemm_video = 'wemm_video'
 
     jev = 'jev'
     clef = 'clef'

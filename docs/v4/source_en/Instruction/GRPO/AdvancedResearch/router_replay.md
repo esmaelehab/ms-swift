@@ -89,7 +89,7 @@ Environment requirements:
 - R3 requires vLLM ≥ 0.14.0 to support returning `routed_experts` information.
 - Router Replay is currently only available with the Megatron backend.
 
-The v5 router replay usage (including the Transformers backend and remote R3) is documented with v5: see the "Router replay" section of `docs/v5/source_en/algorithms/online-rl.mdx`.
+This page covers the concept only. For the runnable flags and the example, see the [MoE routing replay](../../../../../v5/source_en/algorithms/online-rl.mdx) section in v5; the script is `examples/v5/rl/grpo/router_replay/router_replay.sh`.
 
 ### Relationship with Training-Inference Correction
 
